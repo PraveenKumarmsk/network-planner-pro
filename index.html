@@ -484,6 +484,7 @@
       <button class="tab-btn" data-tab="cmds">03 · Cisco Config</button>
       <button class="tab-btn" data-tab="supernet">04 · Supernetting</button>
       <button class="tab-btn" data-tab="calc">05 · Subnet Calc</button>
+      <button class="tab-btn" data-tab="ssc">06 · Subnet / Supernet</button>
     </div>
 
     <div class="panel active" id="panel-plan">
@@ -533,6 +534,36 @@
         <button id="calcBtn">Calculate</button>
       </div>
       <div class="calc-grid" id="calcGrid"></div>
+    </div>
+
+    <div class="panel" id="panel-ssc">
+      <div class="supernet-card">
+        <h3>Classless IP Calculator</h3>
+        <div class="calc-form">
+          <div class="fg"><label>IP / CIDR</label><input type="text" id="cidrIp" value="192.168.140.130/25" autocomplete="off" spellcheck="false"></div>
+          <button id="cidrBtn">Calculate</button>
+        </div>
+        <div id="cidrOut"></div>
+      </div>
+      <div class="supernet-card">
+        <h3>Subnetting Calculator</h3>
+        <div class="calc-form">
+          <div class="fg"><label>Network / CIDR</label><input type="text" id="subNet" value="192.168.1.0/24" autocomplete="off" spellcheck="false"></div>
+          <div class="fg"><label>Hosts (e.g. 100,50,20 or 50x4)</label><input type="text" id="subHosts" value="100,50,20" autocomplete="off" spellcheck="false"></div>
+          <button id="subBtn">Calculate</button>
+        </div>
+        <div id="subOut"></div>
+      </div>
+      <div class="supernet-card">
+        <h3>Supernetting Calculator</h3>
+        <div class="calc-form">
+          <div class="fg" style="flex:1 1 260px;"><label>Networks (one per line, IP/CIDR)</label><textarea id="supList" rows="5" spellcheck="false">192.168.0.0/24
+192.168.1.0/24
+192.168.3.0/24</textarea></div>
+          <button id="supBtn">Calculate</button>
+        </div>
+        <div id="supOut"></div>
+      </div>
     </div>
   </main>
 </div>
@@ -1431,6 +1462,169 @@ function runQuickCalc(){
 document.getElementById('calcBtn').addEventListener('click', runQuickCalc);
 runQuickCalc();
 
+/* ============================================================
+   Subnetting / Supernetting calculator (tab 06)
+   ============================================================ */
+function parseCidr(text){
+  const m = text.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})\s*\/\s*(\d{1,2})$/);
+  if(!m) return null;
+  const long = ipToLong(m[1]), prefix = Number(m[2]);
+  if(long===null || prefix>32) return null;
+  const size = Math.pow(2, 32-prefix);
+  const start = (long & prefixToMask(prefix))>>>0;
+  return {start, end:start+size-1, prefix, size};
+}
+/* split an address range into aligned CIDR blocks */
+function rangeToBlocks(start, end){
+  const out = [];
+  while(start <= end){
+    let size = 1, prefix = 32;
+    while(prefix>0 && start % (size*2) === 0 && start+size*2-1 <= end){ size *= 2; prefix--; }
+    out.push({start, end:start+size-1, prefix, size});
+    start += size;
+  }
+  return out;
+}
+function blockInfo(b){
+  const small = b.size<=2;
+  return {
+    net: longToIp(b.start)+'/'+b.prefix,
+    first: longToIp(small ? b.start : b.start+1),
+    last: longToIp(small ? b.end : b.end-1),
+    bcast: small ? '— (n/a)' : longToIp(b.end),
+    range: longToIp(b.start)+' – '+longToIp(b.end),
+    usable: small ? b.size : b.size-2
+  };
+}
+function sscTable(head, body){
+  return `<div class="table-scroll" style="margin-bottom:14px;"><table><thead><tr>${head.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${body.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+function sscGrid(cells){
+  return `<div class="calc-grid" style="margin-bottom:14px;">${cells.map(([k,v])=>`<div class="calc-cell"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('')}</div>`;
+}
+function sscFree(blocks){
+  if(!blocks.length) return '<div class="row">Free network: <strong>none</strong></div>';
+  const total = blocks.reduce((t,b)=>t+b.size, 0);
+  return `<div class="row" style="margin-bottom:8px;">Free network: <strong>${total} addresses</strong></div>` +
+    sscTable(['Free Network ID','Block Size','Range','Usable Hosts'],
+      blocks.map(b=>{ const i = blockInfo(b); return [i.net, b.size, i.range, i.usable]; }));
+}
+
+function runSubnetting(){
+  const out = document.getElementById('subOut');
+  const fail = msg => { out.innerHTML = `<div class="error-box">${msg}</div>`; };
+  const base = parseCidr(document.getElementById('subNet').value);
+  if(!base) return fail('Network invalid. Example: 192.168.1.0/24');
+
+  const hosts = [];
+  for(const part of document.getElementById('subHosts').value.split(',')){
+    const m = part.trim().match(/^(\d+)(?:\s*[x*]\s*(\d+))?$/i);
+    const h = m ? Number(m[1]) : 0, count = m && m[2] ? Number(m[2]) : 1;
+    if(h<1 || count<1) return fail('Hosts invalid. Example: 100,50,20 or 50x4');
+    if(hosts.length+count > 1024) return fail('Maximum 1024 subnets.');
+    for(let i=0;i<count;i++) hosts.push(h);
+  }
+  hosts.sort((a,b)=>b-a);
+
+  let pointer = base.start;
+  const body = [];
+  for(const h of hosts){
+    const bits = neededHostBits(h, false, false);
+    const size = Math.pow(2, bits);
+    if(pointer+size-1 > base.end) return fail(`Not enough space: ${h} hosts need a block of ${size}, only ${base.end-pointer+1} addresses free.`);
+    const b = {start:pointer, end:pointer+size-1, prefix:32-bits, size};
+    const i = blockInfo(b);
+    body.push([h, i.usable, size, i.net, maskToDotted(prefixToMask(b.prefix)), i.first, i.last, i.bcast, i.range]);
+    pointer += size;
+  }
+  const baseInfo = blockInfo(base);
+  out.innerHTML =
+    sscGrid([['Network ID', baseInfo.net], ['Block Size', base.size], ['Subnets', body.length], ['Used Addresses', pointer-base.start]]) +
+    sscTable(['Hosts','Usable','Block Size','Network ID','Mask','First IP','Last IP','Broadcast','Range'], body) +
+    sscFree(rangeToBlocks(pointer, base.end));
+}
+
+function runSupernetting(){
+  const out = document.getElementById('supOut');
+  const fail = msg => { out.innerHTML = `<div class="error-box">${msg}</div>`; };
+  const lines = document.getElementById('supList').value.split('\n').map(l=>l.trim()).filter(Boolean);
+  if(!lines.length) return fail('Enter at least one network.');
+  const nets = [];
+  for(let n=0;n<lines.length;n++){
+    const b = parseCidr(lines[n]);
+    if(!b) return fail(`Line ${n+1} invalid. Example: 192.168.0.0/24`);
+    nets.push(b);
+  }
+  nets.sort((a,b)=>a.start-b.start || a.prefix-b.prefix);
+
+  const min = nets[0].start, max = Math.max(...nets.map(b=>b.end));
+  let prefix = 32;
+  while(prefix>0 && ((min & prefixToMask(prefix))>>>0) !== ((max & prefixToMask(prefix))>>>0)) prefix--;
+  const size = Math.pow(2, 32-prefix);
+  const start = (min & prefixToMask(prefix))>>>0;
+  const sup = {start, end:start+size-1, prefix, size};
+  const info = blockInfo(sup);
+
+  const free = [];
+  let pointer = sup.start;
+  nets.forEach(b=>{
+    if(b.start > pointer) free.push(...rangeToBlocks(pointer, b.start-1));
+    pointer = Math.max(pointer, b.end+1);
+  });
+  if(pointer <= sup.end) free.push(...rangeToBlocks(pointer, sup.end));
+
+  out.innerHTML =
+    sscGrid([
+      ['Network ID (Supernet)', info.net], ['Subnet Mask', maskToDotted(prefixToMask(prefix))],
+      ['Wildcard', wildcardFromMask(prefixToMask(prefix))], ['Block Size', size],
+      ['Usable Hosts', info.usable], ['First IP', info.first], ['Last IP', info.last],
+      ['Broadcast', info.bcast], ['Range', info.range],
+      ['First Network', blockInfo(nets[0]).net], ['Last Network', blockInfo(nets[nets.length-1]).net]
+    ]) +
+    sscTable(['Network ID','Block Size','First IP','Last IP','Broadcast','Usable Hosts'],
+      nets.map(b=>{ const i = blockInfo(b); return [i.net, b.size, i.first, i.last, i.bcast, i.usable]; })) +
+    sscFree(free);
+}
+function runCidr(){
+  const out = document.getElementById('cidrOut');
+  const text = document.getElementById('cidrIp').value;
+  const b = parseCidr(text);
+  if(!b){ out.innerHTML = '<div class="error-box">Invalid. Example: 192.168.140.130/25</div>'; return; }
+  const ip = longToIp(ipToLong(text.split('/')[0]));
+  const i = blockInfo(b);
+  const first = Number(ip.split('.')[0]);
+  /* default (classful) prefix: A=8, B=16, C=24 */
+  const def = first<128 ? 8 : first<192 ? 16 : first<224 ? 24 : null;
+  const split = def!==null && b.prefix>=def;
+  const count = split ? Math.pow(2, b.prefix-def) : 0;
+  let html = sscGrid([
+    ['IP Address', ip], ['Class', ipClassAndScope(ip).cls], ['Subnet Mask', maskToDotted(prefixToMask(b.prefix))],
+    ['Wildcard', wildcardFromMask(prefixToMask(b.prefix))], ['Usable Hosts', i.usable], ['Networks (subnets)', split ? count : '— (n/a)'],
+    ['Block Size', b.size], ['Network ID', i.net], ['First IP', i.first], ['Last IP', i.last],
+    ['Broadcast', i.bcast], ['Range', i.range]
+  ]);
+  if(split){
+    const parent = (b.start & prefixToMask(def))>>>0;
+    const mine = (b.start-parent)/b.size;
+    const from = Math.floor(mine/256)*256, to = Math.min(count, from+256);
+    const body = [];
+    for(let n=from;n<to;n++){
+      const start = parent + n*b.size;
+      const x = blockInfo({start, end:start+b.size-1, prefix:b.prefix, size:b.size});
+      body.push([x.net, x.first, x.last, x.bcast, x.range, n===mine ? '<span class="pill">Your IP</span>' : 'Free']);
+    }
+    html += `<div class="row" style="margin-bottom:8px;">Free networks: <strong>${count-1}</strong> (inside ${longToIp(parent)}/${def})${count>256 ? ` · showing ${from+1}–${to} of ${count}` : ''}</div>` +
+      sscTable(['Network ID','First IP','Last IP','Broadcast','Range','Status'], body);
+  }
+  out.innerHTML = html;
+}
+document.getElementById('cidrBtn').addEventListener('click', runCidr);
+runCidr();
+document.getElementById('subBtn').addEventListener('click', runSubnetting);
+document.getElementById('supBtn').addEventListener('click', runSupernetting);
+runSubnetting();
+runSupernetting();
+
 const sidebar = document.getElementById('sidebar');
 const backdrop = document.getElementById('drawerBackdrop');
 const fab = document.getElementById('fabDrawer');
@@ -1577,7 +1771,7 @@ if(window.matchMedia('(max-width:768px)').matches && !isStandalone()){
 (function handleUrlParams(){
   const params = new URLSearchParams(location.search);
   const tab = params.get('tab');
-  if (tab && ['plan','topo','cmds','supernet','calc'].includes(tab)) {
+  if (tab && ['plan','topo','cmds','supernet','calc','ssc'].includes(tab)) {
     setTimeout(() => {
       const btn = document.querySelector(`.tab-btn[data-tab="${tab}"]`);
       if (btn) btn.click();
